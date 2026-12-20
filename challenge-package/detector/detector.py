@@ -42,7 +42,14 @@ SCANNER_SOCKET = os.environ.get("SCANNER_SOCKET", "/work/run/scanner/intake.sock
 DEDUP_WINDOW = float(os.environ.get("DETECTOR_DEDUP_WINDOW", "1.0"))
 # Anti-starvation: a job that has waited longer than this goes next regardless of priority.
 MAX_WAIT = float(os.environ.get("DETECTOR_MAX_WAIT", "30"))
-MAX_INFLIGHT = int(os.environ.get("DETECTOR_MAX_INFLIGHT", "128"))   # sent, not yet acked
+# Flow control (see Sender): window = jobs handed to the scanner and not yet verdicted.
+WIN_INIT = float(os.environ.get("DETECTOR_WINDOW_INIT", "32"))
+WIN_MIN = float(os.environ.get("DETECTOR_WINDOW_MIN", "4"))
+WIN_MAX = float(os.environ.get("DETECTOR_WINDOW_MAX", "512"))
+# Extra queueing delay we allow inside the scanner before shrinking the window. Keeping the
+# scanner's own FIFO short keeps the backlog in OUR priority queue, where it can be reordered.
+QUEUE_DELAY_TARGET = float(os.environ.get("DETECTOR_QUEUE_DELAY_TARGET", "0.25"))
+VERDICT_TIMEOUT = float(os.environ.get("DETECTOR_VERDICT_TIMEOUT", "30"))
 LOG_INTERVAL = float(os.environ.get("DETECTOR_LOG_INTERVAL", "5"))
 VERBOSE = os.environ.get("DETECTOR_VERBOSE", "") not in ("", "0")
 
@@ -253,12 +260,19 @@ class Coalescer:
 #  Sender: socket client with backpressure + at-least-once delivery
 # --------------------------------------------------------------------------- #
 class Sender:
-    """Keeps one connection to the scanner.
+    """Keeps one connection to the scanner and never overwhelms it.
 
-    - inflight:    sent, awaiting ack           (bounded by MAX_INFLIGHT)
+    - inflight:    sent, awaiting ack
     - outstanding: accepted, awaiting a verdict (if the scanner drops while these are queued
                    on its side, they are resubmitted -> at-least-once, nothing silently lost)
-    - "busy" ack:  job goes back to the coalescer with exponential backoff.
+
+    Flow control is a congestion window over inflight + outstanding (credit-based, like TCP):
+      * verdict arrives with low queueing delay  -> window += 1/window   (additive increase)
+      * queueing delay above QUEUE_DELAY_TARGET  -> window *= 0.9        (delay-based decrease)
+      * "busy" ack                               -> window *= 0.5 + pause (multiplicative)
+    Queueing delay = verdict RTT minus the recent minimum RTT, so a scanner with a fixed
+    verdict latency is not mistaken for congestion. The window self-clocks to the scanner's real
+    throughput, so "busy" should be rare, and the backlog waits in our priority queue.
     """
 
     def __init__(self, path: str, coalescer: Coalescer, stats: dict):
@@ -274,6 +288,11 @@ class Sender:
         self.pause_until = 0.0
         self.stop = False
         self.reconnect_delay = 0.1     # grows while the scanner keeps dropping us right away
+        self.cwnd = WIN_INIT
+        self.last_cut = 0.0
+        self.min_rtt = float("inf")    # min verdict RTT in the current period
+        self.base_rtt = float("inf")   # min verdict RTT of the previous period (baseline)
+        self.rtt_period_start = time.time()
         self.connected_at = 0.0
         self.down_since = 0.0
 
@@ -349,8 +368,12 @@ class Sender:
     def _on_msg(self, msg: dict) -> None:
         path = msg.get("path")
         if "verdict" in msg:
+            now = time.time()
             with self.lock:
-                self.outstanding.pop(path, None)
+                job = self.outstanding.pop(path, None)
+                if job is not None:
+                    self._on_rtt(now - job["acc_at"], now)
+                self.lock.notify_all()
             self.stats["verdicts"] += 1
             if msg["verdict"] != "clean":
                 self.stats["malicious"] += 1
@@ -371,26 +394,58 @@ class Sender:
                 self.down_since = 0.0
                 self.reconnect_delay = 0.1
             with self.lock:
+                job["acc_at"] = time.time()
                 self.outstanding[path] = job
                 self.backoff = 0.0
         elif msg.get("reason") == "busy":
             self.stats["busy"] += 1
             with self.lock:
+                now = time.time()
+                if now - self.last_cut > 0.1:                # one cut per congestion episode
+                    self.cwnd = max(WIN_MIN, self.cwnd * 0.5)
+                    self.last_cut = now
                 self.backoff = min(max(self.backoff * 2, 0.05), 1.0)
-                self.pause_until = time.time() + self.backoff
+                self.pause_until = now + self.backoff
             self.co.add(job["path"], job["reason"], job["observed_at"], delay=self.backoff)
         else:
             self.stats["rejected"] += 1
             log(f"scanner rejected job: {msg}")
+
+    def _on_rtt(self, rtt: float, now: float) -> None:
+        """Window update on each verdict (caller holds the lock)."""
+        if now - self.rtt_period_start > 10.0:               # refresh the baseline every 10s
+            self.base_rtt = self.min_rtt if self.min_rtt != float("inf") else self.base_rtt
+            self.min_rtt = float("inf")
+            self.rtt_period_start = now
+        self.min_rtt = min(self.min_rtt, rtt)
+        base = min(self.base_rtt, self.min_rtt)
+        if rtt - base > QUEUE_DELAY_TARGET:
+            if now - self.last_cut > QUEUE_DELAY_TARGET:
+                self.cwnd = max(WIN_MIN, self.cwnd * 0.9)
+                self.last_cut = now
+        else:
+            self.cwnd = min(WIN_MAX, self.cwnd + 1.0 / self.cwnd)
+
+    def _expire_outstanding(self, now: float) -> None:
+        """A scanner that never verdicts must not pin the window shut (caller holds lock)."""
+        old = [p for p, j in self.outstanding.items() if now - j["acc_at"] > VERDICT_TIMEOUT]
+        for p in old:
+            del self.outstanding[p]
+        if old:
+            self.stats["verdict_timeouts"] += len(old)
+
+    def in_window(self) -> int:
+        return sum(map(len, self.inflight.values())) + len(self.outstanding)
 
     # -- outbound loop -- #
     def run(self) -> None:
         self._connect()
         while not self.stop:
             with self.lock:
-                while not self.stop and (sum(map(len, self.inflight.values())) >= MAX_INFLIGHT
+                while not self.stop and (self.in_window() >= int(self.cwnd)
                                          or time.time() < self.pause_until):
-                    self.lock.wait(max(0.005, self.pause_until - time.time()))
+                    self._expire_outstanding(time.time())
+                    self.lock.wait(max(0.005, min(0.5, self.pause_until - time.time())))
                 sock, gen = self.sock, self.gen
             if sock is None:
                 self._connect()
@@ -788,7 +843,7 @@ def make_watcher(co: Coalescer, stats: dict):
 # --------------------------------------------------------------------------- #
 def main() -> int:
     stats = dict(events=0, sent=0, accepted=0, busy=0, rejected=0, verdicts=0, malicious=0,
-                 resubmitted=0, vanished=0, overflows=0)
+                 resubmitted=0, vanished=0, overflows=0, verdict_timeouts=0)
     co = Coalescer(DEDUP_WINDOW)
     sender = Sender(SCANNER_SOCKET, co, stats)
     watcher = make_watcher(co, stats)
@@ -817,7 +872,7 @@ def main() -> int:
         log("events={events} sent={sent} accepted={accepted} busy={busy} verdicts={verdicts} "
             "resubmitted={resubmitted} vanished={vanished} overflows={overflows}".format(**d)
             + f" | pending={co.depth()} inflight={sum(map(len, sender.inflight.values()))} "
-              f"awaiting_verdict={len(sender.outstanding)}")
+              f"awaiting_verdict={len(sender.outstanding)} window={sender.cwnd:.0f}")
     log("stopped")
     return 0
 
