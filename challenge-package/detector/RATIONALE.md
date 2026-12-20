@@ -134,7 +134,17 @@ that takes about 80 s to drain whatever the detector does. Priority decides what
 
 ## Limits and next steps
 
-- **Restarts:** changes made while the detector is stopped are not seen yet. The fix is to persist
+- **Restarts (agreed scope for Phase 1: start fresh from "now"):** changes made while the
+  detector is down are not seen. In production that is a real gap, because a web shell dropped
+  during a restart would go unnoticed. Planned design:
+  - Every few seconds, write a **checkpoint**: the time of the last event fully processed.
+  - On startup, mark the filesystem first, then run a **catch-up scan** for relevant files whose
+    `ctime` is newer than the checkpoint, minus some slack. `ctime` can't be set from userspace,
+    so back-dated mtimes don't hide changes.
+  - Feed those files through the same coalescer at a lower priority than live events.
+  - Also persist the **unsent queue** on shutdown, so a graceful restart loses nothing.
+  - The catch-up scan costs a tree walk. It is only needed after downtime, and its I/O can be
+    rate-limited.
   the last-event timestamp and run the same ctime catch-up scan at startup.
 - **Writes through a long-lived open handle** are reported only when the file is closed. Adding
   `MODIFY` with a quiet-period timer would cover that.
