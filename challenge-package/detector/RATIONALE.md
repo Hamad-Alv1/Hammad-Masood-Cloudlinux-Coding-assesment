@@ -138,12 +138,21 @@ during extreme floods, and latency for low-risk edits.
 | steady + flapping scanner | 100% | 100% | 0.99 | 0 | 2 ms / 2.8 s |
 | **incident 50k + scanner outages** (15 s up / 3 s down, queue dropped) | **100%** | **100%** | 0.32 | **0** | 33 s / 72 s (scanner-bound, about 80 s of work); planted `.php` files in **3.5 s and 20 s**, planted `.js` in 61 s |
 | crash + scanner outage + restart | **7/7 changes delivered** | | | | |
+| burst 5k with the memory cap forced to **300** pending paths (dirty-directory mode) | **100%** | 100% | 0.83 | 0 | 0.7 s / 13 s; planted files in 0.1 s and 11 s |
 
 **About the incident latencies:** the burst creates about 15k genuinely new files. At 200 jobs/s,
 the about 7.5k new PHP-like files alone take about 40 s, so a planted `.js` (second risk tier)
 waits behind them by design. Also note that "accepted by the scanner" is not "scanned": the
 Phase 1 sender showed lower accept-latency only because it pushed 1,000 jobs into the scanner's
 FIFO, where they waited just as long, but in an order that could no longer be changed.
+
+**The memory-cap test shows the trade-off at work.** With the queue capped far below the
+backlog, nothing was lost. The cost was more duplicate submissions (0.83 jobs per change, up
+from 0.45), because a directory rescan resubmits its recently changed files. Latency was also
+higher, and rescanned files lose their "new file" priority. This test caught a real bug in my
+first version: a rescan whose results didn't fit re-recorded the directory with "now" as its
+change time, and the next ctime scan skipped those files (74% recall). Rescans now carry the
+original change time.
 
 The p95 for *ordinary* edits went up in the burst (3.1 s to 7.8 s). That is deliberate: they now
 wait in our queue behind riskier files, instead of in the scanner's FIFO.

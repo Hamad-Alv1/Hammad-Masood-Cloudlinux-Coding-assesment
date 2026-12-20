@@ -167,7 +167,12 @@ def scan_for_changes(co, top: str, since: float, recursive: bool = True) -> int:
     """Submit relevant (or executable) files under top whose ctime >= since.
 
     ctime cannot be set from userspace, so back-dated mtimes (timestomping) don't hide a change.
-    Used for overflow recovery, restart catch-up and dirty-directory drains."""
+    Used for overflow recovery, restart catch-up and dirty-directory drains.
+
+    Jobs carry the ORIGINAL change-window start as observed_at: if the queue is still full they
+    are re-recorded as dirty dirs with that time, so the next drain uses the same `since`
+    (stamping them with "now" would make the next ctime scan skip them)."""
+    obs = since + 2.0
     n, stack = 0, [top]
     while stack:
         d = stack.pop()
@@ -188,9 +193,9 @@ def scan_for_changes(co, top: str, since: float, recursive: bool = True) -> int:
                     if st.st_ctime < since:
                         continue
                     if is_relevant_name(ent.name):
-                        co.add(ent.path, "modified", time.time()); n += 1
+                        co.add(ent.path, "modified", obs); n += 1
                     elif st.st_mode & 0o111:
-                        co.add(ent.path, "chmod-x", time.time()); n += 1
+                        co.add(ent.path, "chmod-x", obs); n += 1
                 except OSError:
                     pass
     return n
