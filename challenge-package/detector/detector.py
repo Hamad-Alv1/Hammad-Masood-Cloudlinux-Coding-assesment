@@ -54,8 +54,12 @@ EXEC_SUFFIXES = (".php", ".phtml", ".php5", ".phar", ".inc", ".htaccess")
 PRIO_URGENT, PRIO_HIGH, PRIO_NORMAL = 0, 1, 2
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def log(msg: str) -> None:
-    print(f"[detector] {time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
+    with _LOG_LOCK:
+        print(f"[detector] {time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
 
 
 def is_relevant_name(name: str) -> bool:
@@ -245,10 +249,15 @@ class Sender:
         self.backoff = 0.0
         self.pause_until = 0.0
         self.stop = False
+        self.reconnect_delay = 0.1     # grows while the scanner keeps dropping us right away
+        self.connected_at = 0.0
+        self.down_since = 0.0
 
     # -- connection management -- #
     def _connect(self) -> None:
-        delay = 0.1
+        delay = self.reconnect_delay
+        if delay > 0.1:
+            time.sleep(delay)
         while not self.stop:
             try:
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -257,8 +266,10 @@ class Sender:
                     self.sock = s
                     self.gen += 1
                     gen = self.gen
+                self.connected_at = time.time()
                 threading.Thread(target=self._reader, args=(s, gen), daemon=True).start()
-                log(f"connected to scanner {self.path}")
+                if self.down_since == 0.0 or VERBOSE:
+                    log(f"connected to scanner {self.path}")
                 return
             except OSError as e:
                 if delay >= 1.6 and VERBOSE:
@@ -285,7 +296,14 @@ class Sender:
         for j in requeue:
             self.co.add(j["path"], j["reason"], j["observed_at"], delay=0.2)
         self.stats["resubmitted"] += len(requeue)
-        log(f"scanner connection lost ({why}); requeued {len(requeue)} job(s)")
+        # flapping scanner (accepts then drops at once): back off instead of spinning
+        short = time.time() - self.connected_at < 1.0
+        self.reconnect_delay = min(self.reconnect_delay * 2, 2.0) if short else 0.1
+        if self.down_since == 0.0:
+            self.down_since = time.time()
+            log(f"scanner connection lost ({why}); requeued {len(requeue)} job(s)")
+        elif requeue:
+            log(f"requeued {len(requeue)} job(s) after another disconnect")
 
     # -- inbound: acks + verdicts -- #
     def _reader(self, s: socket.socket, gen: int) -> None:
@@ -324,6 +342,10 @@ class Sender:
             return
         if msg.get("accepted"):
             self.stats["accepted"] += 1
+            if self.down_since:
+                log(f"scanner back: first job accepted after {time.time() - self.down_since:.1f}s")
+                self.down_since = 0.0
+                self.reconnect_delay = 0.1
             with self.lock:
                 self.outstanding[path] = job
                 self.backoff = 0.0

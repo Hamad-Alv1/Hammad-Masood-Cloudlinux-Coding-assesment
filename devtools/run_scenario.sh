@@ -15,7 +15,9 @@ DET="$(pwd -W 2>/dev/null || pwd)/challenge-package/detector"
 SCEN="${1:-steady}"; shift || true
 
 docker volume inspect $VOL >/dev/null 2>&1 || docker volume create $VOL >/dev/null
-if ! docker run --rm -v $VOL:/work --entrypoint sh $IMG -c 'test -f /work/seed.json'; then
+# fresh tree every run (the load driver's chmod +x etc. would otherwise carry over)
+docker run --rm -v $VOL:/work --entrypoint sh $IMG -c 'rm -rf /work/home /work/seed.json'
+if true; then
   docker run --rm -v $VOL:/work $IMG seed --root /work/home --accounts ${ACCOUNTS:-10} \
     --files-per-account ${FILES:-800} --seed 0 --manifest /work/seed.json
 fi
