@@ -40,8 +40,11 @@ SCANNER_SOCKET = os.environ.get("SCANNER_SOCKET", "/work/run/scanner/intake.sock
 # A path that was just submitted is not resubmitted sooner than this (trailing-edge coalesce:
 # the LAST write inside the window is always submitted, so the final content gets scanned).
 DEDUP_WINDOW = float(os.environ.get("DETECTOR_DEDUP_WINDOW", "1.0"))
-# Anti-starvation: a job that has waited longer than this goes next regardless of priority.
+# Anti-starvation: jobs that have waited longer than MAX_WAIT get a guaranteed share of the
+# scanner (1 in AGING_SHARE submissions), so low-risk edits always progress while risky files
+# keep the rest. (Absolute precedence for aged jobs would degrade a long backlog into FIFO.)
 MAX_WAIT = float(os.environ.get("DETECTOR_MAX_WAIT", "30"))
+AGING_SHARE = int(os.environ.get("DETECTOR_AGING_SHARE", "5"))
 # Flow control (see Sender): window = jobs handed to the scanner and not yet verdicted.
 WIN_INIT = float(os.environ.get("DETECTOR_WINDOW_INIT", "32"))
 WIN_MIN = float(os.environ.get("DETECTOR_WINDOW_MIN", "4"))
@@ -220,6 +223,7 @@ class Coalescer:
         self.last_sent: dict[str, float] = {}
         self.dirty_dirs: dict[str, float] = {}  # dir -> earliest change time (overflow mode)
         self._seq = 0
+        self._takes = 0
         self.closed = False
 
     def add(self, path: str, reason: str, observed_at: float, delay: float = 0.0) -> None:
@@ -261,8 +265,9 @@ class Coalescer:
                     job = self.pending.get(path)
                     if job and job["seq"] == seq:
                         self._make_ready(job["prio"], job["rank"], job["observed_at"], seq, path)
-                # aging: the oldest ready job jumps the queue once it has waited MAX_WAIT
-                while self.fifo:
+                # aging: every AGING_SHARE-th take goes to the oldest job if it waited MAX_WAIT
+                self._takes += 1
+                while self.fifo and self._takes % AGING_SHARE == 0:
                     obs, seq, path = self.fifo[0]
                     job = self.pending.get(path)
                     if not job or job["seq"] != seq:
