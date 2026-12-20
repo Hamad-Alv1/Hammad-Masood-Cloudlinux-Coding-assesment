@@ -50,6 +50,13 @@ WIN_MAX = float(os.environ.get("DETECTOR_WINDOW_MAX", "512"))
 # scanner's own FIFO short keeps the backlog in OUR priority queue, where it can be reordered.
 QUEUE_DELAY_TARGET = float(os.environ.get("DETECTOR_QUEUE_DELAY_TARGET", "0.25"))
 VERDICT_TIMEOUT = float(os.environ.get("DETECTOR_VERDICT_TIMEOUT", "30"))
+# Durability + bounded memory
+STATE_DIR = os.environ.get("DETECTOR_STATE_DIR", "/var/lib/detector")
+SNAPSHOT_INTERVAL = float(os.environ.get("DETECTOR_SNAPSHOT_INTERVAL", "1.0"))
+# Above this many distinct pending files, new changes are tracked per DIRECTORY instead of per
+# file ("dirty dirs", re-scanned by ctime once the backlog drains): memory stays bounded by the
+# number of directories, and nothing is dropped. Cost: extra scan I/O + coarser priority.
+MAX_PENDING = int(os.environ.get("DETECTOR_MAX_PENDING", "200000"))
 LOG_INTERVAL = float(os.environ.get("DETECTOR_LOG_INTERVAL", "5"))
 VERBOSE = os.environ.get("DETECTOR_VERBOSE", "") not in ("", "0")
 
@@ -153,6 +160,39 @@ def raise_inotify_limits() -> None:
             pass
 
 
+def scan_for_changes(co, top: str, since: float, recursive: bool = True) -> int:
+    """Submit relevant (or executable) files under top whose ctime >= since.
+
+    ctime cannot be set from userspace, so back-dated mtimes (timestomping) don't hide a change.
+    Used for overflow recovery, restart catch-up and dirty-directory drains."""
+    n, stack = 0, [top]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for ent in it:
+                try:
+                    if ent.is_dir(follow_symlinks=False):
+                        if recursive:
+                            stack.append(ent.path)
+                        continue
+                    if not ent.is_file(follow_symlinks=False):
+                        continue
+                    st = ent.stat(follow_symlinks=False)
+                    if st.st_ctime < since:
+                        continue
+                    if is_relevant_name(ent.name):
+                        co.add(ent.path, "modified", time.time()); n += 1
+                    elif st.st_mode & 0o111:
+                        co.add(ent.path, "chmod-x", time.time()); n += 1
+                except OSError:
+                    pass
+    return n
+
+
 # --------------------------------------------------------------------------- #
 #  Coalescer: dedup + trailing-edge debounce + priority
 # --------------------------------------------------------------------------- #
@@ -178,6 +218,7 @@ class Coalescer:
         self.ready: list = []                   # (prio, rank, observed_at, seq, path)
         self.fifo: list = []                    # (observed_at, seq, path) for aging
         self.last_sent: dict[str, float] = {}
+        self.dirty_dirs: dict[str, float] = {}  # dir -> earliest change time (overflow mode)
         self._seq = 0
         self.closed = False
 
@@ -189,6 +230,11 @@ class Coalescer:
                 if prio < job["prio"]:
                     job["prio"], job["reason"] = prio, reason
                 job["observed_at"] = min(job["observed_at"], observed_at)
+                return
+            if len(self.pending) >= MAX_PENDING:
+                # memory bound reached: degrade to per-directory tracking, never drop
+                d = os.path.dirname(path)
+                self.dirty_dirs[d] = min(self.dirty_dirs.get(d, observed_at), observed_at)
                 return
             now = time.time()
             due = max(now + delay, self.last_sent.get(path, 0.0) + self.window)
@@ -252,6 +298,22 @@ class Coalescer:
     def _make_ready(self, prio: int, rank: float, observed_at: float, seq: int, path: str) -> None:
         heapq.heappush(self.ready, (prio, rank, observed_at, seq, path))
         heapq.heappush(self.fifo, (observed_at, seq, path))
+
+    def take_dirty(self, max_dirs: int) -> list:
+        """Hand out dirty dirs to re-scan once the backlog has room again."""
+        with self.cv:
+            if not self.dirty_dirs or len(self.pending) > MAX_PENDING // 2:
+                return []
+            out = []
+            for d in list(self.dirty_dirs)[:max_dirs]:
+                out.append((d, self.dirty_dirs.pop(d)))
+            return out
+
+    def snapshot(self) -> tuple[list, dict]:
+        with self.cv:
+            jobs = [{"path": j["path"], "reason": j["reason"], "observed_at": j["observed_at"]}
+                    for j in self.pending.values()]
+            return jobs, dict(self.dirty_dirs)
 
     def depth(self) -> int:
         with self.cv:
@@ -445,6 +507,13 @@ class Sender:
         if old:
             self.stats["verdict_timeouts"] += len(old)
 
+    def snapshot(self) -> list:
+        """Jobs handed to the scanner but not yet verdicted (must survive a restart)."""
+        with self.lock:
+            jobs = [j for js in self.inflight.values() for j in js] + list(self.outstanding.values())
+            return [{"path": j["path"], "reason": j["reason"], "observed_at": j["observed_at"]}
+                    for j in jobs]
+
     def in_window(self) -> int:
         return sum(map(len, self.inflight.values())) + len(self.outstanding)
 
@@ -498,6 +567,8 @@ class Watcher:
         self.co = co
         self.stats = stats
         self.ino = Inotify()
+        self.ready = threading.Event()
+        self.last_ok = time.time()
         self.wd_path: dict[int, str] = {}
         self.executable: set[str] = set()      # files known to have an x bit (to detect +x)
         self.new_files: set[str] = set()       # IN_CREATE seen, waiting for IN_CLOSE_WRITE
@@ -624,7 +695,8 @@ class Watcher:
 
     def run(self, stop: threading.Event) -> None:
         self.initial_scan()
-        last_ok = time.time()
+        self.last_ok = time.time()
+        self.ready.set()
         while not stop.is_set():
             events = self.ino.read_events(0.5)
             now = time.time()
@@ -640,9 +712,8 @@ class Watcher:
                     log(f"error handling event on {name!r}: {e!r}")
             if overflow:
                 # events were lost somewhere after last_ok: catch up by ctime (2s slack)
-                self._rescan(since=last_ok - 2.0)
-            if events:
-                last_ok = now
+                self._rescan(since=self.last_ok - 2.0)
+            self.last_ok = now                  # everything read so far is handled
 
 
 # --------------------------------------------------------------------------- #
@@ -761,6 +832,8 @@ class FanotifyWatcher(Watcher):
         self.fan = Fanotify(self.root)
         self.prefix = self.root.rstrip("/") + "/"
         self.exec_known = threading.Event()
+        self.ready = threading.Event()
+        self.last_ok = time.time()
 
     def on_new_dir(self, path: str) -> None:
         pass                                    # filesystem mark already covers new dirs
@@ -795,20 +868,13 @@ class FanotifyWatcher(Watcher):
     def _rescan(self, since: float) -> None:
         log(f"fanotify queue OVERFLOW: rescanning for changes since {since:.3f}")
         self.stats["overflows"] += 1
-        for dp, _dirs, files in os.walk(self.root):
-            for f in files:
-                p = os.path.join(dp, f)
-                try:
-                    st = os.lstat(p)
-                except OSError:
-                    continue
-                if st.st_ctime >= since and (is_relevant_name(f) or st.st_mode & 0o111):
-                    self.co.add(p, "modified", time.time())
+        scan_for_changes(self.co, self.root, since)
 
     def run(self, stop: threading.Event) -> None:
         log(f"fanotify: filesystem mark on {self.root} (no per-directory watches)")
         threading.Thread(target=self._learn_exec, daemon=True, name="exec-walk").start()
-        last_ok = time.time()
+        self.last_ok = time.time()
+        self.ready.set()
         while not stop.is_set():
             events = self.fan.read_events(0.5)
             now = time.time()
@@ -833,9 +899,8 @@ class FanotifyWatcher(Watcher):
                         except Exception as e:
                             log(f"error handling event on {path!r}: {e!r}")
             if overflow:
-                self._rescan(since=last_ok - 2.0)
-            if events:
-                last_ok = now
+                self._rescan(since=self.last_ok - 2.0)
+            self.last_ok = now                  # everything read so far is handled
 
 
 def make_watcher(co: Coalescer, stats: dict):
@@ -852,9 +917,59 @@ def make_watcher(co: Coalescer, stats: dict):
 
 
 # --------------------------------------------------------------------------- #
+#  Spool: crash-safe snapshot of everything not yet verdicted + a checkpoint
+# --------------------------------------------------------------------------- #
+class Spool:
+    """Atomic JSON snapshot (write tmp + fsync + rename) every SNAPSHOT_INTERVAL.
+
+    Holds: unsent jobs, jobs sent but not verdicted, dirty dirs, and a checkpoint time
+    (every change observed before it is in the snapshot). On restart: reload all of that and
+    catch up on the downtime with a ctime scan from the checkpoint."""
+
+    def __init__(self, state_dir: str):
+        self.dir = None
+        for d in (state_dir, "/tmp/detector-state"):
+            try:
+                os.makedirs(d, exist_ok=True)
+                if os.access(d, os.W_OK):
+                    self.dir = d
+                    break
+            except OSError:
+                continue
+        self.path = os.path.join(self.dir, "spool.json") if self.dir else None
+        if not self.path:
+            log("WARNING: no writable state dir; queue will not survive a restart")
+
+    def load(self) -> dict | None:
+        if not self.path or not os.path.exists(self.path):
+            return None
+        try:
+            with open(self.path) as fh:
+                return json.load(fh)
+        except (OSError, ValueError) as e:
+            log(f"WARNING: unreadable spool {self.path}: {e}; falling back to full catch-up")
+            return {"checkpoint": 0.0, "jobs": [], "dirty_dirs": {}}
+
+    def save(self, checkpoint: float, jobs: list, dirty: dict) -> None:
+        if not self.path:
+            return
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w") as fh:
+                json.dump({"version": 1, "checkpoint": checkpoint, "jobs": jobs,
+                           "dirty_dirs": dirty}, fh, separators=(",", ":"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log(f"WARNING: spool write failed: {e}")
+
+
+# --------------------------------------------------------------------------- #
 def main() -> int:
     stats = dict(events=0, sent=0, accepted=0, busy=0, rejected=0, verdicts=0, malicious=0,
-                 resubmitted=0, vanished=0, overflows=0, verdict_timeouts=0)
+                 resubmitted=0, vanished=0, overflows=0, verdict_timeouts=0, restored=0,
+                 caught_up=0)
     root = os.path.abspath(SEED_TREE).rstrip("/") + "/"
 
     def account_of(path: str) -> str:            # first path component under the tree root
@@ -876,20 +991,57 @@ def main() -> int:
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
+    spool = Spool(STATE_DIR)
+    state = spool.load()
+
     threading.Thread(target=sender.run, daemon=True, name="sender").start()
     wt = threading.Thread(target=watcher.run, args=(stop,), daemon=True, name="watcher")
     wt.start()
 
+    if state is not None:
+        # 1) restore what was queued / unverdicted at the last snapshot
+        for j in state.get("jobs", []):
+            co.add(j["path"], j["reason"], j["observed_at"])
+        with co.cv:
+            for d, t in state.get("dirty_dirs", {}).items():
+                co.dirty_dirs[d] = min(co.dirty_dirs.get(d, t), t)
+        stats["restored"] = len(state.get("jobs", []))
+        since = float(state.get("checkpoint", 0.0)) - 2.0
+
+        # 2) catch up on the downtime -- only AFTER the watcher is live, so no gap
+        def catch_up():
+            watcher.ready.wait()
+            t0 = time.time()
+            n = scan_for_changes(co, watcher.root, since)
+            stats["caught_up"] = n
+            log(f"restart catch-up: {n} file(s) changed since checkpoint "
+                f"({time.time() - t0:.1f}s); restored {stats['restored']} queued job(s)")
+        threading.Thread(target=catch_up, daemon=True, name="catch-up").start()
+
+    def snapshot():
+        checkpoint = watcher.last_ok if watcher.ready.is_set() else time.time()
+        jobs, dirty = co.snapshot()
+        spool.save(checkpoint, jobs + sender.snapshot(), dirty)
+
     prev = dict(stats)
-    while not stop.wait(LOG_INTERVAL):
+    last_log = time.time()
+    while not stop.wait(SNAPSHOT_INTERVAL):
+        snapshot()
+        for d, t in co.take_dirty(200):                   # drain overflow-mode dirty dirs
+            scan_for_changes(co, d, t - 2.0, recursive=False)
+        if time.time() - last_log < LOG_INTERVAL:
+            continue
+        last_log = time.time()
         co.prune()
         d = {k: stats[k] - prev[k] for k in stats}
         prev = dict(stats)
         log("events={events} sent={sent} accepted={accepted} busy={busy} verdicts={verdicts} "
             "resubmitted={resubmitted} vanished={vanished} overflows={overflows}".format(**d)
             + f" | pending={co.depth()} inflight={sum(map(len, sender.inflight.values()))} "
-              f"awaiting_verdict={len(sender.outstanding)} window={sender.cwnd:.0f}")
-    log("stopped")
+              f"awaiting_verdict={len(sender.outstanding)} window={sender.cwnd:.0f}"
+              f" dirty_dirs={len(co.dirty_dirs)}")
+    snapshot()                                            # graceful stop: persist everything
+    log("stopped (state saved)")
     return 0
 
 
