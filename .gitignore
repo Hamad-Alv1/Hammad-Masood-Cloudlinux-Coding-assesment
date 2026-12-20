@@ -1,0 +1,8 @@
+# original package archive and its baseline git metadata (kept locally only)
+*.tar.gz
+challenge-package.baseline.git/
+# runtime data from the fixtures
+challenge-package/work/
+challenge-package/submission.patch
+__pycache__/
+*.pyc
