@@ -16,7 +16,7 @@ cp /repo/challenge-package/detector/run.sh /repo/challenge-package/detector/dete
 chmod 644 detector/detector.py detector/RATIONALE.md; chmod 755 detector/run.sh
 cp detector/RATIONALE.md RATIONALE.md
 python3 packaging/make_submission.py --archive
-cp submission.patch submission.tar.gz /out/
+cp submission.patch submission.tar.gz RATIONALE.md /out/
 echo "--- verify: apply to a fresh copy"
 mkdir -p /v && tar -xzf /repo/challenge-package.tar.gz -C /v && cd /v/challenge-package
 git apply --check /out/submission.patch && git apply /out/submission.patch
