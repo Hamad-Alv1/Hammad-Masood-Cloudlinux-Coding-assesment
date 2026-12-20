@@ -73,7 +73,10 @@ during extreme floods, and latency for low-risk edits.
 - **Fair per account:** start-time fair queuing on a per-account virtual clock, within each
   priority. One account rewriting 20k files can't push another account's single new file to
   the back.
-- **Aging:** anything that has waited 30 s goes next, so nothing starves.
+- **Aging as a capacity share:** jobs that have waited more than 30 s get 1 in 5 submissions,
+  so nothing starves while risky files keep 80% of capacity. A first version gave aged jobs
+  absolute precedence. In an 80 s backlog that turned the queue back into FIFO and delayed the
+  planted files to 41–70 s, so I changed it.
 
 **4. A new or changed file is never silently lost.** Every loss path is closed explicitly:
 
@@ -133,8 +136,14 @@ during extreme floods, and latency for low-risk edits.
 | burst 5k, Phase 1 sender | 100% | 100% | 0.61 | 120 | 23 ms / 3.1 s |
 | **burst 5k, Phase 2 flow control** | 100% | 100% | **0.45** | **0** | 0.1 s / 7.8 s; **planted files in 19 ms and 133 ms** |
 | steady + flapping scanner | 100% | 100% | 0.99 | 0 | 2 ms / 2.8 s |
-| **incident 50k + scanner outages** | _TBD_ | | | | |
+| **incident 50k + scanner outages** (15 s up / 3 s down, queue dropped) | **100%** | **100%** | 0.32 | **0** | 33 s / 72 s (scanner-bound, about 80 s of work); planted `.php` files in **3.5 s and 20 s**, planted `.js` in 61 s |
 | crash + scanner outage + restart | **7/7 changes delivered** | | | | |
+
+**About the incident latencies:** the burst creates about 15k genuinely new files. At 200 jobs/s,
+the about 7.5k new PHP-like files alone take about 40 s, so a planted `.js` (second risk tier)
+waits behind them by design. Also note that "accepted by the scanner" is not "scanned": the
+Phase 1 sender showed lower accept-latency only because it pushed 1,000 jobs into the scanner's
+FIFO, where they waited just as long, but in an order that could no longer be changed.
 
 The p95 for *ordinary* edits went up in the burst (3.1 s to 7.8 s). That is deliberate: they now
 wait in our queue behind riskier files, instead of in the scanner's FIFO.

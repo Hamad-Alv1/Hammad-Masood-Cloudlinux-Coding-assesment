@@ -6,3 +6,4 @@ challenge-package/work/
 challenge-package/submission.patch
 __pycache__/
 *.pyc
+submission/
