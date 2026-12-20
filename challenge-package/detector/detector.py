@@ -162,15 +162,20 @@ class Coalescer:
     - A path already pending absorbs new changes (dedup) and keeps its earliest observed_at.
     - A path submitted < DEDUP_WINDOW ago is scheduled for last_sent + window (trailing edge),
       so bursts of rewrites become ~1 job/window/path but the final content is still scanned.
-    - Ready jobs leave in priority order (new PHP / +x first), then oldest-first.
+    - Ready jobs leave in priority order (new PHP / +x first). Within a priority, accounts are
+      served FAIRLY (start-time fair queueing on a per-account virtual clock): an account
+      rewriting 20k files cannot push another account's single new file to the back.
     """
 
-    def __init__(self, window: float):
+    def __init__(self, window: float, account_of=lambda p: ""):
         self.window = window
+        self.account_of = account_of
+        self.vtime = 0.0                        # virtual time = rank of the last job served
+        self.acct_last: dict[str, float] = {}   # account -> rank of its last enqueued job
         self.cv = threading.Condition()
         self.pending: dict[str, dict] = {}      # path -> job
         self.timers: list = []                  # (due, seq, path) not yet ready
-        self.ready: list = []                   # (prio, observed_at, seq, path)
+        self.ready: list = []                   # (prio, rank, observed_at, seq, path)
         self.fifo: list = []                    # (observed_at, seq, path) for aging
         self.last_sent: dict[str, float] = {}
         self._seq = 0
@@ -188,10 +193,13 @@ class Coalescer:
             now = time.time()
             due = max(now + delay, self.last_sent.get(path, 0.0) + self.window)
             self._seq += 1
+            acct = self.account_of(path)
+            rank = max(self.vtime, self.acct_last.get(acct, 0.0)) + 1.0
+            self.acct_last[acct] = rank
             self.pending[path] = {"path": path, "reason": reason, "observed_at": observed_at,
-                                  "prio": prio, "seq": self._seq}
+                                  "prio": prio, "seq": self._seq, "rank": rank}
             if due <= now:
-                self._make_ready(prio, observed_at, self._seq, path)
+                self._make_ready(prio, rank, observed_at, self._seq, path)
             else:
                 heapq.heappush(self.timers, (due, self._seq, path))
             self.cv.notify()
@@ -206,7 +214,7 @@ class Coalescer:
                     _, seq, path = heapq.heappop(self.timers)
                     job = self.pending.get(path)
                     if job and job["seq"] == seq:
-                        self._make_ready(job["prio"], job["observed_at"], seq, path)
+                        self._make_ready(job["prio"], job["rank"], job["observed_at"], seq, path)
                 # aging: the oldest ready job jumps the queue once it has waited MAX_WAIT
                 while self.fifo:
                     obs, seq, path = self.fifo[0]
@@ -217,18 +225,21 @@ class Coalescer:
                     if now - obs >= MAX_WAIT:
                         heapq.heappop(self.fifo)
                         del self.pending[path]
+                        self.vtime = max(self.vtime, job["rank"])
                         self.last_sent[path] = now
                         return job
                     break
                 while self.ready:
-                    prio, _, seq, path = heapq.heappop(self.ready)
+                    prio, _, _, seq, path = heapq.heappop(self.ready)
                     job = self.pending.get(path)
                     if job and job["seq"] == seq:
                         # the job may have been upgraded after it became ready
                         if job["prio"] < prio:
-                            heapq.heappush(self.ready, (job["prio"], job["observed_at"], seq, path))
+                            heapq.heappush(self.ready, (job["prio"], job["rank"],
+                                                        job["observed_at"], seq, path))
                             continue
                         del self.pending[path]
+                        self.vtime = max(self.vtime, job["rank"])
                         self.last_sent[path] = now
                         return job
                 if self.closed or now >= deadline:
@@ -238,8 +249,8 @@ class Coalescer:
                     wait = min(wait, max(0.001, self.timers[0][0] - now))
                 self.cv.wait(wait)
 
-    def _make_ready(self, prio: int, observed_at: float, seq: int, path: str) -> None:
-        heapq.heappush(self.ready, (prio, observed_at, seq, path))
+    def _make_ready(self, prio: int, rank: float, observed_at: float, seq: int, path: str) -> None:
+        heapq.heappush(self.ready, (prio, rank, observed_at, seq, path))
         heapq.heappush(self.fifo, (observed_at, seq, path))
 
     def depth(self) -> int:
@@ -844,7 +855,12 @@ def make_watcher(co: Coalescer, stats: dict):
 def main() -> int:
     stats = dict(events=0, sent=0, accepted=0, busy=0, rejected=0, verdicts=0, malicious=0,
                  resubmitted=0, vanished=0, overflows=0, verdict_timeouts=0)
-    co = Coalescer(DEDUP_WINDOW)
+    root = os.path.abspath(SEED_TREE).rstrip("/") + "/"
+
+    def account_of(path: str) -> str:            # first path component under the tree root
+        return path[len(root):].split("/", 1)[0] if path.startswith(root) else ""
+
+    co = Coalescer(DEDUP_WINDOW, account_of)
     sender = Sender(SCANNER_SOCKET, co, stats)
     watcher = make_watcher(co, stats)
     stop = threading.Event()
