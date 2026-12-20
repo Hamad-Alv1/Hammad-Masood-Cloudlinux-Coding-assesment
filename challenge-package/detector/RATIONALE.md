@@ -44,6 +44,20 @@ So the guarantee is: **every change is submitted at least once, possibly late, p
 twice.** The cost is memory and disk proportional to *distinct* changed files, extra I/O
 during extreme floods, and latency for low-risk edits.
 
+**Confirmed with the Product Owner:**
+- **Occasional duplicate scans are acceptable and expected.** Missing a malicious change is the
+  worst outcome.
+- **A small local state file (`/var/lib/detector`) is acceptable**, if it stays small and
+  efficient.
+
+**State footprint:**
+- One JSON file of about 100 bytes per pending path. It is empty when idle, and was about 1.5 MB
+  at the peak of the 50k burst.
+- Written atomically (tmp + fsync + rename), **only when the queue has changed**, plus one write
+  every 10 s to advance the checkpoint. An idle host costs one tiny write per 10 s.
+- If the state directory isn't writable, the detector falls back to `/tmp/detector-state` and
+  logs a warning.
+
 ## How each Phase 2 requirement is met
 
 **1. The scanner is never overwhelmed: credit-based flow control.**
@@ -91,7 +105,7 @@ during extreme floods, and latency for low-risk edits.
 
 **5. The scanner is briefly unavailable: what happened meanwhile is kept.**
 - Detection never stops. Changes keep queuing (merged) while the scanner is down.
-- Every 1 s the **spool** atomically writes (tmp + fsync + rename) three things to
+- At most every 1 s, and only when something changed, the **spool** atomically writes (tmp + fsync + rename) three things to
   `DETECTOR_STATE_DIR`: the unsent queue, the jobs sent but not yet verdicted, and a
   **checkpoint** (everything observed before it is in the snapshot).
 - **On restart:**

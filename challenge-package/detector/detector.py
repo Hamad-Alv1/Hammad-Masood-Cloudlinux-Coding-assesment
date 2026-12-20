@@ -1028,10 +1028,18 @@ def main() -> int:
                 f"({time.time() - t0:.1f}s); restored {stats['restored']} queued job(s)")
         threading.Thread(target=catch_up, daemon=True, name="catch-up").start()
 
-    def snapshot():
+    last_save = {"sig": None, "t": 0.0}
+
+    def snapshot(force: bool = False):
+        """Write the spool only when the queue changed, or every 10 s to advance the
+        checkpoint: an idle host costs one small write per 10 s, not one per second."""
         checkpoint = watcher.last_ok if watcher.ready.is_set() else time.time()
+        sig = (co._seq, co.depth(), len(co.dirty_dirs), stats["accepted"], stats["verdicts"])
+        if not force and sig == last_save["sig"] and time.time() - last_save["t"] < 10.0:
+            return
         jobs, dirty = co.snapshot()
         spool.save(checkpoint, jobs + sender.snapshot(), dirty)
+        last_save["sig"], last_save["t"] = sig, time.time()
 
     prev = dict(stats)
     last_log = time.time()
@@ -1050,7 +1058,7 @@ def main() -> int:
             + f" | pending={co.depth()} inflight={sum(map(len, sender.inflight.values()))} "
               f"awaiting_verdict={len(sender.outstanding)} window={sender.cwnd:.0f}"
               f" dirty_dirs={len(co.dirty_dirs)}")
-    snapshot()                                            # graceful stop: persist everything
+    snapshot(force=True)                                  # graceful stop: persist everything
     log("stopped (state saved)")
     return 0
 
