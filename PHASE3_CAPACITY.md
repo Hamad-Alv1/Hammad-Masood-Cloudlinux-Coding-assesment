@@ -21,6 +21,7 @@ I asked the PO, who said:
 - a typical account makes a few hundred relevant changes a day and tens of thousands of noise changes, about 100 to 1
 - normal load is fairly steady, around 200 relevant changes per minute across the whole host
 - incidents or mass updates can rewrite around 50,000 relevant files within seconds
+- after a 50,000-file incident, finishing the scan of every changed file within about 5 minutes is acceptable; longer than that raises the risk
 
 From that, I took 300 relevant and 30,000 noise changes per account per day. 200 a minute is 288,000 a day, and 288,000 / 300 ≈ 1,000 accounts on a typical server. I also assumed about 25,000 files per account, so a typical server has about 25 million files.
 
@@ -36,14 +37,16 @@ Bursts, where the real limits are
 
 A 50,000-change incident in a few seconds is about 10,000 events a second, close to what one core can take in. In my test it kept up, and the 50,000 changes merged into about 15,000 distinct files. The scanner then needs 15,000 / 200 ≈ 75 seconds to get through them. The riskiest files go first, so a new PHP file got scanned within seconds.
 
+That's well inside the PO's 5-minute target. They estimated 250 seconds, assuming every change is scanned. Merging repeat changes is what gets it down to 75. The same target also gives a hard limit: 5 minutes × 200 jobs a second = 60,000 distinct changed files per incident. Past that, the last files get scanned late no matter what the detector does, unless there's more scanner capacity.
+
 Here's what breaks as bursts get bigger, in order:
 
 1. Event intake on one core, at about 10,000 to 13,000 events a second. A burst faster than that, sustained for more than a few seconds, backs up in the kernel queue, and latency goes up for every account. Nothing is lost, but everything slows down.
-2. Time until the burst is fully scanned. This is set by the scanner: 200 distinct files a second, so 12,000 a minute. A 100,000-file incident means about 8 minutes before the last low-risk file is scanned.
+2. The 5-minute target, at about 60,000 distinct changed files per incident. The scanner gets through 12,000 a minute, so a 100,000-file incident means about 8 minutes before the last low-risk file is scanned. Risky files still go first, so a new web shell is scanned within seconds even then.
 3. Saving the queue to disk. Past about 150,000 distinct files waiting, one save takes more than a second, and it slows everything else while it runs. At the 50k→15k ratio I saw, that's an incident of roughly 500,000 changes.
 4. Recovery after a crash. Live detection comes back immediately, but the catch-up scan has to look at every file. 25 million files at 8,000 a second is about 50 minutes, maybe 10 to 20 on fast NVMe.
 
-So which resource runs out first? In steady state, none, for any realistic server. In a burst, it's the detector's single core taking in events, at about 10,000 to 13,000 a second. The scanner then decides how long until the whole incident has been scanned. If I had to give one number: one instance comfortably protects a 1,000-account server and its 50,000-change incidents. It starts to struggle with bursts above about 10,000 events a second, or once more than about 150,000 distinct files are waiting.
+So which resource runs out first? In steady state, none, for any realistic server. In a burst, it's the detector's single core taking in events, at about 10,000 to 13,000 a second. The scanner then decides how long until the whole incident has been scanned. If I had to give one number: one instance comfortably protects a 1,000-account server and its 50,000-change incidents, finishing them in about 75 seconds against a 5-minute target. The limit is an incident of about 60,000 distinct files, or bursts above about 10,000 events a second, whichever comes first. The two are about the same size, which suggests the detector and one scanner are well matched. Beyond that, the next fix is more scanner capacity, not a faster detector.
 
 If an attacker wanted to push me past this
 
