@@ -481,43 +481,56 @@ class Watcher:
             self.executable.discard(path)
         # any other IN_ATTRIB (atime/mtime touch, chown, same mode) is metadata-only noise
 
+    def dispatch(self, path: str, name: str, ev: str, is_dir: bool, now: float) -> None:
+        """Backend-neutral event handling. ev in create|close_write|moved_to|attrib|gone."""
+        if is_dir:
+            if ev in ("create", "moved_to"):
+                self.on_new_dir(path)
+            return
+        if ev == "create":
+            self.new_files.add(path)
+        elif ev == "close_write":
+            created = path in self.new_files
+            self.new_files.discard(path)
+            if is_relevant_name(name):
+                self.co.add(path, "created" if created else "modified", now)
+            if created:
+                self._check_exec(path, now)
+        elif ev == "moved_to":
+            self.new_files.discard(path)
+            if is_relevant_name(name):
+                self.co.add(path, "replaced", now)
+            self._check_exec(path, now)
+        elif ev == "attrib":
+            self._check_exec(path, now)
+        elif ev == "gone":
+            self.new_files.discard(path)
+            self.executable.discard(path)
+
+    def on_new_dir(self, path: str) -> None:
+        # new dir: watch it, then sweep it (files may land before the watch exists)
+        self._watch_tree(path, submit_existing=True)
+
     def handle(self, wd: int, mask: int, name: str, now: float) -> None:
         if mask & IN_IGNORED:
             self.wd_path.pop(wd, None)
             return
         base = self.wd_path.get(wd)
-        if base is None:
-            return
-        if not name:                            # event on the watched dir itself
-            return
-        path = os.path.join(base, name)
-        if mask & IN_ISDIR:
-            if mask & (IN_CREATE | IN_MOVED_TO):
-                # new dir: watch it, then sweep it (files may land before the watch exists)
-                self._watch_tree(path, submit_existing=True)
+        if base is None or not name:            # unknown wd / event on the dir itself
             return
         if mask & IN_CREATE:
-            self.new_files.add(path)
+            ev = "create"
+        elif mask & IN_CLOSE_WRITE:
+            ev = "close_write"
+        elif mask & IN_MOVED_TO:
+            ev = "moved_to"
+        elif mask & IN_ATTRIB:
+            ev = "attrib"
+        elif mask & (IN_DELETE | IN_MOVED_FROM):
+            ev = "gone"
+        else:
             return
-        if mask & IN_CLOSE_WRITE:
-            created = path in self.new_files
-            self.new_files.discard(path)
-            if is_relevant_name(name):
-                self.co.add(path, "created" if created else "modified", now)
-            self._check_exec(path, now) if created else None
-            return
-        if mask & IN_MOVED_TO:
-            self.new_files.discard(path)
-            if is_relevant_name(name):
-                self.co.add(path, "replaced", now)
-            self._check_exec(path, now)
-            return
-        if mask & IN_ATTRIB:
-            self._check_exec(path, now)
-            return
-        if mask & (IN_DELETE | IN_MOVED_FROM):
-            self.new_files.discard(path)
-            self.executable.discard(path)
+        self.dispatch(os.path.join(base, name), name, ev, bool(mask & IN_ISDIR), now)
 
     def run(self, stop: threading.Event) -> None:
         self.initial_scan()
@@ -543,13 +556,218 @@ class Watcher:
 
 
 # --------------------------------------------------------------------------- #
+#  fanotify backend (preferred: one filesystem-wide mark, no per-directory watches)
+# --------------------------------------------------------------------------- #
+FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_QUEUE, FAN_UNLIMITED_MARKS = 0x1, 0x2, 0x10, 0x20
+FAN_REPORT_DIR_FID, FAN_REPORT_NAME = 0x400, 0x800
+FAN_MARK_ADD, FAN_MARK_FILESYSTEM = 0x1, 0x100
+FAN_ATTRIB, FAN_CLOSE_WRITE, FAN_MOVED_FROM, FAN_MOVED_TO = 0x4, 0x8, 0x40, 0x80
+FAN_CREATE, FAN_DELETE, FAN_Q_OVERFLOW, FAN_ONDIR = 0x100, 0x200, 0x4000, 0x40000000
+FAN_EVENT_INFO_TYPE_DFID_NAME = 2
+AT_FDCWD = -100
+FAN_MASK = (FAN_CLOSE_WRITE | FAN_MOVED_TO | FAN_MOVED_FROM | FAN_CREATE | FAN_DELETE |
+            FAN_ATTRIB | FAN_ONDIR)
+_META = struct.Struct("=IBBHQii")         # struct fanotify_event_metadata (24 bytes)
+_INFO_HDR = struct.Struct("=BBH")         # struct fanotify_event_info_header
+_FH_HDR = struct.Struct("=Ii")            # struct file_handle: handle_bytes, handle_type
+
+
+class Fanotify:
+    def __init__(self, root: str):
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        libc.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        libc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64,
+                                       ctypes.c_int, ctypes.c_char_p]
+        libc.open_by_handle_at.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        self._obh = libc.open_by_handle_at
+        flags = (FAN_CLOEXEC | FAN_NONBLOCK | FAN_UNLIMITED_QUEUE | FAN_UNLIMITED_MARKS |
+                 FAN_REPORT_DIR_FID | FAN_REPORT_NAME)
+        self.fd = libc.fanotify_init(flags, os.O_RDONLY | getattr(os, "O_LARGEFILE", 0))
+        if self.fd < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, f"fanotify_init: {os.strerror(e)}")
+        if libc.fanotify_mark(self.fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_MASK,
+                              AT_FDCWD, os.fsencode(root)) < 0:
+            e = ctypes.get_errno()
+            os.close(self.fd)
+            raise OSError(e, f"fanotify_mark: {os.strerror(e)}")
+        self.mount_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self._dir_cache: dict[bytes, tuple[str, float]] = {}
+
+    def resolve_dir(self, handle: bytes) -> str | None:
+        """Directory file handle -> current path (short TTL cache; dirs can be renamed)."""
+        now = time.monotonic()
+        hit = self._dir_cache.get(handle)
+        if hit and now - hit[1] < 1.0:
+            return hit[0]
+        fd = self._obh(self.mount_fd, handle, os.O_RDONLY | os.O_DIRECTORY | 0o10000000)  # O_PATH
+        if fd < 0:
+            return None                        # dir already gone (ESTALE)
+        try:
+            path = os.readlink(f"/proc/self/fd/{fd}")
+        finally:
+            os.close(fd)
+        if len(self._dir_cache) > 100_000:
+            self._dir_cache.clear()
+        self._dir_cache[handle] = (path, now)
+        return path
+
+    def read_events(self, timeout: float):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return []
+        try:
+            buf = os.read(self.fd, 1 << 20)
+        except BlockingIOError:
+            return []
+        out, i = [], 0
+        while i + _META.size <= len(buf):
+            ev_len, _v, _r, meta_len, mask, fd, _pid = _META.unpack_from(buf, i)
+            if ev_len < _META.size:
+                break
+            if fd >= 0:
+                os.close(fd)
+            if mask & FAN_ONDIR and mask & (FAN_MOVED_FROM | FAN_MOVED_TO | FAN_DELETE):
+                self._dir_cache.clear()          # a directory moved: cached paths may be stale
+            j, end = i + meta_len, i + ev_len
+            dpath = name = None
+            while j + _INFO_HDR.size <= end:
+                itype, _pad, ilen = _INFO_HDR.unpack_from(buf, j)
+                if ilen == 0:
+                    break
+                if itype == FAN_EVENT_INFO_TYPE_DFID_NAME:
+                    k = j + _INFO_HDR.size + 8                   # skip fsid
+                    hbytes, _htype = _FH_HDR.unpack_from(buf, k)
+                    handle = bytes(buf[k:k + _FH_HDR.size + hbytes])
+                    raw = buf[k + _FH_HDR.size + hbytes:j + ilen]
+                    name = os.fsdecode(raw.split(b"\0", 1)[0])
+                    dpath = self.resolve_dir(handle)
+                j += ilen
+            out.append((mask, dpath, name))
+            i += ev_len
+        return out
+
+
+_FAN_ORDER = ((FAN_CREATE, "create"), (FAN_MOVED_TO, "moved_to"), (FAN_CLOSE_WRITE, "close_write"),
+              (FAN_ATTRIB, "attrib"), (FAN_DELETE | FAN_MOVED_FROM, "gone"))
+
+
+class FanotifyWatcher(Watcher):
+    """Same filtering/dispatch as the inotify watcher; events come from ONE filesystem mark.
+
+    No tree walk is needed to start detecting. A background walk only learns which files are
+    already executable (so +x can be told apart from a metadata touch); until it finishes, an
+    IN_ATTRIB on an executable file we haven't seen yet is submitted (recall over precision).
+    """
+
+    def __init__(self, root: str, co: Coalescer, stats: dict):
+        self.root = os.path.abspath(root)
+        self.co, self.stats = co, stats
+        self.executable: set[str] = set()
+        self.new_files: set[str] = set()
+        while not os.path.isdir(self.root):
+            log(f"waiting for {self.root} to exist")
+            time.sleep(1)
+        self.fan = Fanotify(self.root)
+        self.prefix = self.root.rstrip("/") + "/"
+        self.exec_known = threading.Event()
+
+    def on_new_dir(self, path: str) -> None:
+        pass                                    # filesystem mark already covers new dirs
+
+    def _learn_exec(self) -> None:
+        t0, n = time.time(), 0
+        for dp, _dirs, files in os.walk(self.root):
+            for f in files:
+                p = os.path.join(dp, f)
+                try:
+                    if os.lstat(p).st_mode & 0o111:
+                        self.executable.add(p)
+                except OSError:
+                    pass
+                n += 1
+        self.exec_known.set()
+        log(f"background walk: {n:,} files, {len(self.executable):,} already executable "
+            f"({time.time() - t0:.1f}s)")
+
+    def _check_exec(self, path: str, now: float) -> None:
+        if not self.exec_known.is_set():
+            try:
+                st = os.lstat(path)
+                if stat.S_ISREG(st.st_mode) and st.st_mode & 0o111 and path not in self.executable:
+                    self.executable.add(path)
+                    self.co.add(path, "chmod-x", now)
+                    return
+            except OSError:
+                return
+        super()._check_exec(path, now)
+
+    def _rescan(self, since: float) -> None:
+        log(f"fanotify queue OVERFLOW: rescanning for changes since {since:.3f}")
+        self.stats["overflows"] += 1
+        for dp, _dirs, files in os.walk(self.root):
+            for f in files:
+                p = os.path.join(dp, f)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if st.st_ctime >= since and (is_relevant_name(f) or st.st_mode & 0o111):
+                    self.co.add(p, "modified", time.time())
+
+    def run(self, stop: threading.Event) -> None:
+        log(f"fanotify: filesystem mark on {self.root} (no per-directory watches)")
+        threading.Thread(target=self._learn_exec, daemon=True, name="exec-walk").start()
+        last_ok = time.time()
+        while not stop.is_set():
+            events = self.fan.read_events(0.5)
+            now = time.time()
+            overflow = False
+            for mask, dpath, name in events:
+                self.stats["events"] += 1
+                if mask & FAN_Q_OVERFLOW:
+                    overflow = True
+                    continue
+                if not dpath or not name:
+                    continue
+                path = os.path.join(dpath, name)
+                if not path.startswith(self.prefix):
+                    continue                    # same filesystem, outside the watched tree
+                # fanotify MERGES queued events on the same object (e.g. CREATE|CLOSE_WRITE
+                # arrive as one record), so replay every bit in causal order.
+                is_dir = bool(mask & FAN_ONDIR)
+                for bit, ev in _FAN_ORDER:
+                    if mask & bit:
+                        try:
+                            self.dispatch(path, name, ev, is_dir, now)
+                        except Exception as e:
+                            log(f"error handling event on {path!r}: {e!r}")
+            if overflow:
+                self._rescan(since=last_ok - 2.0)
+            if events:
+                last_ok = now
+
+
+def make_watcher(co: Coalescer, stats: dict):
+    backend = os.environ.get("DETECTOR_BACKEND", "auto")
+    if backend in ("auto", "fanotify"):
+        try:
+            return FanotifyWatcher(SEED_TREE, co, stats)
+        except (OSError, AttributeError) as e:
+            if backend == "fanotify":
+                raise
+            log(f"fanotify unavailable ({e}); falling back to inotify")
+    raise_inotify_limits()
+    return Watcher(SEED_TREE, co, stats)
+
+
+# --------------------------------------------------------------------------- #
 def main() -> int:
     stats = dict(events=0, sent=0, accepted=0, busy=0, rejected=0, verdicts=0, malicious=0,
                  resubmitted=0, vanished=0, overflows=0)
-    raise_inotify_limits()
     co = Coalescer(DEDUP_WINDOW)
     sender = Sender(SCANNER_SOCKET, co, stats)
-    watcher = Watcher(SEED_TREE, co, stats)
+    watcher = make_watcher(co, stats)
     stop = threading.Event()
 
     def on_signal(signum, _frame):
