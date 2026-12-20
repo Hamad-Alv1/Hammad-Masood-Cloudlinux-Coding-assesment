@@ -81,14 +81,26 @@ raise the inotify limits. Both backends feed the same filter, dedup and sender c
 
 ## Dedup, priority, backpressure
 
+**Targets agreed with the Product Owner:**
+- Under normal load, a relevant change reaches the scanner within about **2 s**.
+- During a burst, the scanner (about 200 jobs/s) is the bottleneck. The riskiest files may be
+  scanned first, provided backpressure is respected and nothing is starved.
+
 - **Coalescer:** at most one pending job per path, and new changes merge into it.
-  - A path that was just submitted is held for `DETECTOR_DEDUP_WINDOW` (default 2 s).
+  - A path that was just submitted is held for `DETECTOR_DEDUP_WINDOW` (default 1 s). This keeps
+    a repeat edit of the same file within the 2 s target.
   - The **last change inside the window is still sent** when the window ends, so the final
     content is always scanned.
 - **Priority:** when the scanner is saturated, jobs go out in this order:
   1. new PHP-like files and files that gained `+x` (classic web-shell drops);
   2. other new or replaced files;
   3. modifications.
+
+  Within a priority level, the oldest job goes first.
+- **Aging (anti-starvation):** a job that has waited longer than `DETECTOR_MAX_WAIT` (default
+  30 s) goes next, whatever its priority. Under a sustained flood, ordinary edits are delayed but
+  never stuck indefinitely. This bounds the risk of a change that looks harmless never being
+  scanned.
 - **Sender:** keeps up to 128 jobs in flight on one persistent connection.
   - On a `busy` ack, the job goes back into the queue and sending pauses with exponential backoff
     (50 ms up to 1 s).
@@ -110,7 +122,7 @@ raise the inotify limits. Both backends feed the same filter, dedup and sender c
 | Scenario | Backend | Recall | Precision | Jobs per relevant op | Latency p50 / p95 |
 |---|---|---|---|---|---|
 | steady | fanotify | 100% | 100% | 1.00 | 2 ms / 3 ms |
-| dedup-stress (50 rewrites of 5 files) | fanotify | 100% | 100% | 0.20 | 2 ms / 2 ms |
+| dedup-stress (50 rewrites of 5 files) | fanotify | 100% | 100% | 0.30 (1 s window) | 2 ms / 2 ms |
 | burst 5k + 2 needles | fanotify | 100% | 100% | 0.58 | 10 ms / 2.1 s; needles in 6–10 ms |
 | steady + flapping scanner (4 s up / 1.5 s down) | fanotify | 100% | 100% | 0.99 | 2 ms / 2.8 s |
 | incident (steady → 50k burst → steady) | inotify | 100% | 100% | 0.32 | 22 s / 59 s (scanner-bound) |
