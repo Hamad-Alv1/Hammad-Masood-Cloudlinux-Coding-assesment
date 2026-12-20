@@ -16,7 +16,7 @@ The detector is one Python process, so it effectively gets one core no matter ho
 
 What I assumed about a real server
 
-These are my guesses, and they matter more than anything I measured:
+These matter more than anything I measured. I checked the change rates with the PO, who said a typical account makes "a few hundred" relevant changes and "tens of thousands" of noise changes a day, about 100 to 1. That's what I'd assumed:
 
 - each account has about 25,000 files (a WordPress site with plugins and uploads)
 - each account makes about 300 relevant changes a day (updates, cached .html pages)
@@ -45,7 +45,7 @@ Two weaker spots show up before memory does:
 - During a really big incident, saving the queue gets slow. Past about 150,000 waiting files a save takes over a second, and it slows everything else down while it runs. The 50k-change test only queued 15k files, so it was fine there.
 - After a crash, live detection comes back right away, but the catch-up scan has to look at every file. 60 million files at 8,000 a second is a couple of hours, or maybe 20 to 40 minutes on fast NVMe. Changes made during the downtime get scanned late. They aren't lost.
 
-How sure am I? The noise rate is the big unknown. If accounts only make 10,000 noise events a day, the CPU limit moves out to about 7,500 accounts and the scanner becomes the limit at 4,000. So I'd say 2,500 to 4,000 accounts per server.
+How sure am I? The PO confirmed the daily rates are in the right range, so the bigger unknowns now are how spiky the peaks are and how much noise a given server really has. If accounts only make 10,000 noise events a day, the CPU limit moves out to about 7,500 accounts and the scanner becomes the limit at 4,000. So I'd say 2,500 to 4,000 accounts per server.
 
 If an attacker wanted to push me past this
 
@@ -60,7 +60,7 @@ What I'd change:
 
 The strongest objection to this
 
-Most of this rests on numbers I made up. I measured what the detector costs, but not what real customers do. If my 300 and 30,000 per day are off by 3×, so is my answer. I also measured on a laptop with tiny test files, not a production server. Before trusting it, I'd run the detector in count-only mode on a few real servers for a week and redo the sums with real data.
+It still rests on rough numbers. The PO confirmed the daily rates are the right order of magnitude, but "a few hundred" and "tens of thousands" can easily be 3× either way, and my 10× peak factor is a guess. If those are off by 3×, so is my answer. I also measured on a laptop with tiny test files, not a production server. Before trusting it, I'd run the detector in count-only mode on a few real servers for a week and redo the sums with real data.
 
 What I took from the AI, and what I didn't
 
