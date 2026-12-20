@@ -1,231 +1,113 @@
-# Detector: rationale (Phase 2: scale, noise, durability)
+# Detector rationale (Phase 2)
 
-`detector/run.sh` starts `detector.py`, a single Python 3 process with **no dependencies**
-(stdlib only; kernel APIs are called through `ctypes`). It watches `$SEED_TREE` and submits
-relevant changes to `$SCANNER_SOCKET`.
+`run.sh` starts `detector.py`. It's a single Python process with no dependencies; the kernel calls go through ctypes. It watches `$SEED_TREE` and sends relevant changes to `$SCANNER_SOCKET`.
 
-```
-fanotify FS mark ─┐                  ┌──────── Coalescer ────────┐
- (inotify fallback)┴▶ filter ─▶ dedup │ priority ▸ fair per account │ ─▶ Sender ─▶ scanner
-        │                            │ aging ▸ memory cap → dirty dirs│    │ congestion window
-        └ overflow: ctime rescan ───▶└────────────┬───────────────┘    │ busy ⇒ shrink + retry
-                                   Spool (disk, 1 s): queue + unverdicted + checkpoint
-                                   restart ⇒ reload + ctime catch-up from checkpoint
-```
+## How it detects changes
 
-## The central trade-off: I chose never-lose over strictly bounded resources
+I use fanotify with a filesystem-wide mark (`FAN_MARK_FILESYSTEM` with `FAN_REPORT_DFID_NAME`, kernel 5.9+). The PO confirmed we run as root, and the target is thousands of accounts with millions of files. inotify would need a watch on every directory there: minutes of walking the tree at startup, about 1 KB of kernel memory per watch, and a race where files land in a new folder before its watch exists. One fanotify mark avoids all three.
 
-You can't have both. A burst can produce more distinct changed files than any fixed buffer
-holds, and the scanner drains at only about 200 jobs/s. So when the backlog outgrows the
-budget, something has to give: **drop work** (bounded, lossy) or **keep it and pay with
-resources and latency** (lossless, not strictly bounded).
+If fanotify isn't available (old kernel, no `CAP_SYS_ADMIN`, overlayfs), the detector falls back to inotify by itself. Both feed the same pipeline. `DETECTOR_BACKEND=inotify` forces the fallback.
 
-**I chose never-lose.** Here is why that is the right call for this product:
-- **The cost of a miss is unbounded; the cost of a delay is bounded.** The one change that
-  matters, the web shell, is by definition indistinguishable from the 20,000 rewrites around it
-  until it has been scanned. Any shedding policy can shed it. A delayed scan still catches it.
-- **Attackers control the load.** A lossy design hands them a switch: flood the box, and the
-  real payload falls off the end of the queue.
-- **"Silently lost" is the failure the brief singles out.** Latency is already traded away
-  explicitly (priority, aging), so delay is a visible, managed cost.
+Events I act on:
+- `CLOSE_WRITE`: the write is finished, so the scanner sees the whole file.
+- `CREATE`: to tell `created` apart from `modified`.
+- `MOVED_TO`: atomic replaces (write a temp file, then rename it).
+- `ATTRIB`: only when the file has just become executable. A plain atime touch is ignored.
 
-**I don't let resources grow blindly. Growth is shaped so it stays proportional to the
-filesystem, not to the attack:**
+fanotify sometimes merges several events for one file into a single record, so I handle every flag in it, in order.
 
-| Resource | Bound |
+Relevant files are anything ending in `.php .phtml .php5 .phar .inc .htaccess .js .html .htm`, plus any file that gains `+x`. I skip `.log .tmp .swp`, names ending in `~`, and media/CSS.
+
+I considered auditd and eBPF. They'd tell us which process made the change, but they're heavier and harder to run across many kernels. Periodic scanning is too slow to be the main mechanism, so I only use it for recovery.
+
+## What changed for Phase 2
+
+**The scanner is never flooded.** I keep a limit on how many jobs the scanner is holding (sent, but no verdict yet). The limit grows slowly while verdicts come back quickly. It shrinks when the scanner's queue starts to add delay, and halves on a "busy" reply. The point is to keep the scanner's own queue short: once a job is in its queue I can't reorder it, but while it's in mine I can. In the 5k burst, "busy" replies went from 120 to 0 with the same throughput.
+
+**The same file isn't sent over and over.** Each path has at most one pending job, and later changes merge into it. After a file is sent, it waits 1 s before it can be sent again, and the last change in that second is always sent, so the final content gets scanned.
+
+**The important change isn't buried.**
+- New PHP-like files and newly executable files go first, then other new or replaced files, then plain edits.
+- Within each level, accounts take turns, so one infected account rewriting 20k files can't push another account's new file to the back.
+- Jobs waiting more than 30 s get one slot in every five, so ordinary edits can't starve.
+
+My first version let old jobs jump straight to the front. In a long backlog that turned the queue back into first-in-first-out and delayed the planted files to over a minute, so I changed it to a share.
+
+**Nothing is silently lost.**
+
+| What could lose a change | What happens instead |
 |---|---|
-| Pending queue | **One entry per distinct path**, whatever the number of events: 50k events became about 15k entries. |
-| Above `DETECTOR_MAX_PENDING` (default 200k) | The detector **degrades instead of dropping**. New changes are recorded per *directory* (dirty dirs), and those directories are re-scanned by `ctime` once the backlog drains. Memory is then bounded by the number of directories. The cost is extra scan I/O and coarser prioritisation for those files. |
-| Scanner load | **Strictly bounded** by the congestion window (below). The unbounded part lives in our queue, never in the scanner. |
-| Disk | The spool is the size of the backlog: about 100 B per pending path. |
-| Kernel queue | `FAN_UNLIMITED_QUEUE`. Under fanotify the kernel holds events until we read them. See the strongest objection below. |
+| Scanner says busy | Requeued with backoff |
+| Scanner drops its queue during an outage | Jobs stay tracked until their verdict and are resent after reconnect |
+| Kernel event queue overflows | Rescan by ctime from the last good point |
+| My own memory limit | Track changed folders instead of files (see below) |
+| Detector crashes or restarts | State on disk, plus a catch-up scan |
 
-So the guarantee is: **every change is submitted at least once, possibly late, possibly
-twice.** The cost is memory and disk proportional to *distinct* changed files, extra I/O
-during extreme floods, and latency for low-risk edits.
+**Scanner downtime doesn't lose anything.** Detection keeps running while the scanner is down, and changes pile up in the queue. Every second (only if something changed, and at least every 10 s) I save the queue, the jobs waiting for a verdict, and a checkpoint time to `/var/lib/detector`. The write is atomic (temp file + fsync + rename). On restart I put the fanotify mark back first, reload the saved queue, then scan for files whose ctime is newer than the checkpoint. I use ctime because programs can't set it back, unlike mtime.
 
-**Confirmed with the Product Owner:**
-- **Occasional duplicate scans are acceptable and expected.** Missing a malicious change is the
-  worst outcome.
-- **A small local state file (`/var/lib/detector`) is acceptable**, if it stays small and
-  efficient.
+The PO confirmed that a small local state file is fine as long as it stays light. It's about 100 bytes per pending file, empty when idle, and about 1.5 MB at the peak of the 50k burst.
 
-**State footprint:**
-- One JSON file of about 100 bytes per pending path. It is empty when idle, and was about 1.5 MB
-  at the peak of the 50k burst.
-- Written atomically (tmp + fsync + rename), **only when the queue has changed**, plus one write
-  every 10 s to advance the checkpoint. An idle host costs one tiny write per 10 s.
-- If the state directory isn't writable, the detector falls back to `/tmp/detector-state` and
-  logs a warning.
+## The central trade-off
 
-## How each Phase 2 requirement is met
+You can't guarantee never losing a change and also keep memory strictly bounded. A big enough attack touches more distinct files than any fixed buffer holds, and the scanner only clears about 200 jobs a second. At that point you either drop work or keep it and pay for it.
 
-**1. The scanner is never overwhelmed: credit-based flow control.**
-- The sender keeps a **congestion window** over jobs the scanner has received but not yet given
-  a verdict for. That is effectively the scanner's own queue.
-- **Window updates:**
-  - each verdict that comes back with low queueing delay: `+1/window` (additive increase);
-  - queueing delay above 250 ms: `×0.9`;
-  - a `busy` ack: `×0.5` plus a pause.
-- **Queueing delay** is the verdict RTT minus the recent *minimum* RTT, so a scanner with a
-  fixed verdict latency isn't mistaken for congestion.
-- **Why keep the scanner's queue short and the backlog on our side:** a job inside the scanner's
-  FIFO can't be reordered, but a job in our queue can. That is the bufferbloat lesson.
-- **Result:** in the 5k burst, `busy` dropped from 120 to **0** at the same 200/s throughput,
-  and the window settled at about 45.
+I chose never-lose. A missed file might be the web shell, while a delay can be recovered. A design that drops work under load also gives attackers a lever: flood the server until the real payload falls off. The PO confirmed duplicates are acceptable and that a missed malicious file is the worst outcome.
 
-**2. The same file is not submitted repeatedly within a short window.**
-- At most **one pending job per path**. New changes merge into it.
-- A path that was just submitted is held for 1 s (trailing edge, so the **final** content is
-  always scanned).
-- Because the backlog now waits in our queue, more rewrites merge during bursts: 0.45 jobs per
-  change in the 5k burst, down from 0.61.
+I still keep the growth under control:
+- The queue holds one entry per distinct file, not per event. 50k events became about 15k entries.
+- Above 200k pending files, I stop tracking single files and record the changed folders instead, then rescan them by ctime when there's room. Memory is then bounded by the number of folders.
+- The scanner's load is strictly capped by the limit above. Only my queue grows.
 
-**3. The one change that matters is not buried.**
-- **Risk priority:** new PHP-like files and files that gained `+x` go first, then other new or
-  replaced files, then modifications.
-- **Fair per account:** start-time fair queuing on a per-account virtual clock, within each
-  priority. One account rewriting 20k files can't push another account's single new file to
-  the back.
-- **Aging as a capacity share:** jobs that have waited more than 30 s get 1 in 5 submissions,
-  so nothing starves while risky files keep 80% of capacity. A first version gave aged jobs
-  absolute precedence. In an 80 s backlog that turned the queue back into FIFO and delayed the
-  planted files to 41–70 s, so I changed it.
+The cost is more duplicate scans, more disk reads and longer waits for low-risk edits during an extreme flood.
 
-**4. A new or changed file is never silently lost.** Every loss path is closed explicitly:
+## Results
 
-| Loss path | Mitigation |
-|---|---|
-| Scanner `busy` | Requeue with backoff |
-| Scanner drops its queue (outage) | Accepted jobs are tracked until **verdict** and resubmitted after reconnect |
-| Kernel event-queue overflow | `ctime` rescan from the last good read |
-| Our memory cap | Dirty-directory degradation, not drop |
-| Detector crash or restart | Spool + checkpoint + catch-up (next item) |
-| File deleted before submit | Skipped and counted. There is nothing left to scan. |
+Run on the provided harness: 10 accounts × 800 files, Docker Desktop, kernel 6.18. I used the load generator's oracle offline to score these runs; the detector never reads it.
 
-**5. The scanner is briefly unavailable: what happened meanwhile is kept.**
-- Detection never stops. Changes keep queuing (merged) while the scanner is down.
-- At most every 1 s, and only when something changed, the **spool** atomically writes (tmp + fsync + rename) three things to
-  `DETECTOR_STATE_DIR`: the unsent queue, the jobs sent but not yet verdicted, and a
-  **checkpoint** (everything observed before it is in the snapshot).
-- **On restart:**
-  1. the filesystem mark goes up first;
-  2. the spool is reloaded;
-  3. a `ctime` scan from the checkpoint catches up on the downtime. `ctime` can't be set from
-     userspace, so timestomped mtimes don't hide a change.
-- **Crash test.** The scanner was stopped, files changed, the detector was `kill -9`'d, more files
-  changed, then both restarted. **All 7 changes were delivered:** 2 from the spool, 3 from the
-  catch-up scan (including a `chmod +x`), and 2 live.
-
-## Detection approach (from Phase 1, unchanged)
-
-- **fanotify with `FAN_MARK_FILESYSTEM` and `FAN_REPORT_DFID_NAME`** (kernel 5.9 or newer; we have
-  root). One mark covers the whole filesystem. There are no per-directory watches and no
-  startup walk, and new directories are covered from the first byte. At thousands of accounts
-  and millions of files, inotify would need one watch per directory: a minutes-long walk and
-  about 1 KB of kernel memory per directory.
-- **inotify is the automatic fallback** (older kernel, no `CAP_SYS_ADMIN`, overlayfs). Both
-  backends feed the same pipeline.
-- **Events used:**
-  - `CLOSE_WRITE`: the write is complete, so the scanner sees whole content;
-  - `CREATE`: to tell `created` from `modified`;
-  - `MOVED_TO`: `replaced`;
-  - `ATTRIB` + mode check: gained `+x`. An `atime`-only touch is ignored.
-  - fanotify merges events on the same file, so every bit of a merged event is replayed in
-    order.
-- **Watch set** (suffix match): `.php .phtml .php5 .phar .inc .htaccess .js .html .htm`, plus any
-  file that gains `+x`. **Ignored:** `.log .tmp .swp ~` and media/CSS.
-- **Rejected:**
-  - **auditd/eBPF:** they give process attribution, but are heavier and need tuning for each
-    kernel;
-  - **periodic scanning:** seconds-to-minutes latency and full-tree I/O. Scanning is used only for
-    recovery.
-
-## Results (10 accounts × 800 files, Docker Desktop, kernel 6.18)
-
-| Scenario | Recall | Precision | Jobs per change | `busy` | Latency p50 / p95 |
+| Scenario | Recall | Precision | Jobs per change | Busy | Latency p50 / p95 |
 |---|---|---|---|---|---|
-| steady | 100% | 100% | 1.00 | 0 | 2 ms / 2 ms |
-| dedup-stress (50 rewrites of 5 files) | 100% | 100% | 0.30 | 0 | 2 ms / 2 ms |
-| burst 5k, Phase 1 sender | 100% | 100% | 0.61 | 120 | 23 ms / 3.1 s |
-| **burst 5k, Phase 2 flow control** | 100% | 100% | **0.45** | **0** | 0.1 s / 7.8 s; **planted files in 19 ms and 133 ms** |
-| steady + flapping scanner | 100% | 100% | 0.99 | 0 | 2 ms / 2.8 s |
-| **incident 50k + scanner outages** (15 s up / 3 s down, queue dropped) | **100%** | **100%** | 0.32 | **0** | 33 s / 72 s (scanner-bound, about 80 s of work); planted `.php` files in **3.5 s and 20 s**, planted `.js` in 61 s |
-| crash + scanner outage + restart | **7/7 changes delivered** | | | | |
-| burst 5k with the memory cap forced to **300** pending paths (dirty-directory mode) | **100%** | 100% | 0.83 | 0 | 0.7 s / 13 s; planted files in 0.1 s and 11 s |
+| Steady | 100% | 100% | 1.00 | 0 | 2 ms / 2 ms |
+| Same 5 files rewritten 50 times | 100% | 100% | 0.30 | 0 | 2 ms / 2 ms |
+| 5k burst, Phase 1 code | 100% | 100% | 0.61 | 120 | 23 ms / 3.1 s |
+| 5k burst, Phase 2 code | 100% | 100% | 0.45 | 0 | 0.1 s / 7.8 s |
+| 5k burst, memory limit forced to 300 | 100% | 100% | 0.83 | 0 | 0.7 s / 13 s |
+| 50k incident with scanner outages | 100% | 100% | 0.32 | 0 | 33 s / 72 s |
+| Detector killed during a scanner outage | all changes delivered | | | | |
 
-**About the incident latencies:** the burst creates about 15k genuinely new files. At 200 jobs/s,
-the about 7.5k new PHP-like files alone take about 40 s, so a planted `.js` (second risk tier)
-waits behind them by design. Also note that "accepted by the scanner" is not "scanned": the
-Phase 1 sender showed lower accept-latency only because it pushed 1,000 jobs into the scanner's
-FIFO, where they waited just as long, but in an order that could no longer be changed.
+Notes on these numbers:
+- The 50k incident creates about 15k new files. At 200 jobs a second that's around 80 s of work no matter what the detector does. The planted PHP files got through in 3.5 s and 20 s; a planted `.js` file took 61 s because new PHP files rank above it.
+- Ordinary edits wait longer in Phase 2 (p95 went from 3.1 s to 7.8 s in the 5k burst). That's intended: they now queue on my side behind riskier files instead of in the scanner.
+- The memory-limit test caught a real bug. When a folder rescan didn't fit, I re-recorded the folder with the current time, so the next scan skipped those files and recall fell to 74%. Rescans now keep the original change time.
 
-**The memory-cap test shows the trade-off at work.** With the queue capped far below the
-backlog, nothing was lost. The cost was more duplicate submissions (0.83 jobs per change, up
-from 0.45), because a directory rescan resubmits its recently changed files. Latency was also
-higher, and rescanned files lose their "new file" priority. This test caught a real bug in my
-first version: a rescan whose results didn't fit re-recorded the directory with "now" as its
-change time, and the next ctime scan skipped those files (74% recall). Rescans now carry the
-original change time.
+## The strongest objection
 
-The p95 for *ordinary* edits went up in the burst (3.1 s to 7.8 s). That is deliberate: they now
-wait in our queue behind riskier files, instead of in the scanner's FIFO.
+"Never-lose just moves the cost somewhere you aren't looking." I use fanotify's unlimited queue. If my process falls behind, events build up in kernel memory that can't be swapped out. The catch-up and folder rescans also add disk load exactly when the server is under attack. On a shared server, protecting one customer that way could slow down all of them.
 
-## The strongest objection to this approach
+That's fair. In production I'd cap the kernel queue; an overflow already triggers a rescan, so nothing would be lost. I'd also run rescans at low I/O priority. In my tests Python kept up with the 50k burst without falling behind. Still, a big enough flood will cost the host something. I think that's the right price, and the logs make it visible instead of hiding it.
 
-> **"Never-lose" just moves the unboundedness somewhere you aren't watching.**
-> `FAN_UNLIMITED_QUEUE` means that if this Python process can't keep up with a filesystem-wide
-> flood, events pile up in *unswappable kernel memory*. The ctime catch-up and dirty-directory
-> rescans then add I/O exactly when the host is already under attack. On a shared server,
-> protecting one tenant this way can degrade all of them.
+## What I took from my AI assistant, and what I rejected
 
-It is a fair objection, and here is how far I'd go to answer it:
-- **Userspace is fast enough.** Filtering is cheap: it ran the 50k-change burst without lag. A
-  filesystem-wide mark also means one event stream instead of a million watches.
-- **The kernel queue can be capped.** In production I would drop `FAN_UNLIMITED_QUEUE` for a
-  bounded queue. The detector already treats `FAN_Q_OVERFLOW` as "rescan from the last good
-  read", so a capped queue stays lossless at the cost of a rescan.
-- **Rescans should be throttled.** They should run at low I/O priority and be limited to dirty
-  directories, not the whole tree. That would be the next step.
+I built this with Claude Code.
 
-The underlying point still stands: under a large enough flood, never-lose *does* cost the host
-resources. I accept that cost and make it visible in the logs, rather than letting the system
-quietly shed scans.
+I kept:
+- the fanotify design, once the PO confirmed root and scale;
+- the split between the queue and the sender;
+- the idea of a growing and shrinking send limit;
+- falling back to folder tracking when memory runs low.
 
-## What I took from, and rejected in, my AI assistant's output
+I rejected or corrected:
+- its first inotify-only plan;
+- an mtime filter for `touch` noise, because it would also hide files with back-dated timestamps;
+- aging that let old jobs jump the whole queue;
+- any use of the oracle or the test's `evil_` file names inside the detector.
 
-I built this with Claude Code as a pair programmer.
-- **Taken:**
-  - the fanotify filesystem-mark design, once I had confirmed root with the Product Owner;
-  - the coalescer / sender split;
-  - the congestion-window idea for "never overwhelm the scanner";
-  - the dirty-directory degradation as a way to stay lossless while bounding memory.
-- **Rejected or corrected:**
-  - **The first design was inotify-only.** It was reasonable until the Product Owner confirmed
-    root and production scale, so I switched the primary backend.
-  - **A test result that was wrong at first.** The early "misses" in the flapping-scanner test
-    were `chmod +x` on files already made executable by a previous run. That was a flaw in the
-    test harness, not the detector. I made the harness reseed every run instead of changing the
-    detector to chase it.
-  - **A real bug the AI's code had.** It handled only the first flag of a merged fanotify event,
-    so a new file in a new directory was missed. A dedicated functional test caught it.
-  - **A tempting precision filter.** Ignoring `CLOSE_WRITE` when mtime is unchanged would
-    suppress `touch` noise, but it also hides timestomped writes, so I rejected it.
-  - **Shortcuts I rejected:** using the reviewer-only oracle anywhere except offline
-    self-scoring, and keying priority on the test's `evil_` needle token.
-- **How I checked it:** every claim in this note comes from a run of the provided harness or
-  from a dedicated test in this repo. None of it is assumed.
+My tests caught three real bugs in its code: merged fanotify events (a new file in a new folder was missed), a stale folder-path cache after renames, and the rescan timing bug above. One early "miss" turned out to be my test setup reusing files that were already executable, so I fixed the harness, not the detector.
 
-## Limits and next steps
+## Known limits
 
-- **At-least-once means some duplicate scans** after outages or crashes. That is fine for a
-  scanner (the operation is idempotent), but it wastes some capacity.
-- **Catch-up after downtime has coarse reasons.** Files found by the ctime scan are submitted as
-  `modified` with normal priority. Without statx birth time, the scan can't tell a new file from a
-  changed one.
-- **The spool is a full snapshot every second.** At very large backlogs an append-only journal
-  would cost less.
-- **Single scanner connection.** Several scanner instances would need the window split across
-  connections.
-- **Writes through a long-lived open handle** are seen only when the file is closed.
-  **Network filesystems** need a scan-based fallback. **Multiple filesystems** need one mark each.
+- Some files get scanned twice after outages or restarts.
+- The catch-up scan can't tell new files from edited ones, so it sends them all as `modified` at normal priority.
+- The state file is rewritten whole each time; with very large backlogs an append-only log would be cheaper.
+- There's one connection to one scanner.
+- Files kept open for writing are only seen when they're closed.
+- Network filesystems need a scan-based fallback, and each extra filesystem needs its own mark.
